@@ -4,10 +4,10 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { describe, test, beforeEach, afterEach } = require('node:test');
-const { handle } = require('../lib/handle');
+const { handle, safeNext } = require('../lib/handle');
 const { passwordsMatch, createSession, verifySession, COOKIE_NAME } = require('../lib/auth');
 const { PUBLIC_FILES } = require('../lib/public');
-const { build, STATIC, FUNC, listFiles } = require('../scripts/build-output');
+const { build, OUT, STATIC, FUNC, listFiles } = require('../scripts/build-output');
 
 const ROOT = path.join(__dirname, '..');
 const PASSWORD = 'gate-test-password';
@@ -123,6 +123,8 @@ describe('gate', () => {
 
     assert.match(text(index), /name="next" value="\/index\.html"/);
     assert.match(text(news), /name="next" value="\/news\.html"/);
+    assert.match(text(home), /action="\/login"/);
+    assert.doesNotMatch(text(home), /action="\/api\/login"/);
 
     for (const asset of [logo, missingLogo, photo, og]) {
       assert.equal(asset.status, 401);
@@ -227,6 +229,51 @@ describe('gate', () => {
     assert.match(svg.headers['Content-Security-Policy'], /sandbox/);
   });
 
+  test('accepts the password on /login and on /api/login', () => {
+    assert.equal(safeNext('/login'), '/');
+    assert.equal(safeNext('/api/login'), '/');
+
+    const gate = call({ url: '/login' });
+    assert.equal(gate.status, 401);
+    assert.match(text(gate), /action="\/login"/);
+    assert.match(text(gate), /name="next" value="\/"/);
+    assert.doesNotMatch(text(gate), /Sweetgreen/);
+
+    for (const url of ['/login', '/api/login', '/api/gate?__path=login', '/api/gate?__path=api/login']) {
+      const posted = call({
+        method: 'POST',
+        url,
+        headers: { 'x-forwarded-proto': 'https' },
+        body: `password=${encodeURIComponent(PASSWORD)}&next=/`,
+      });
+      assert.equal(posted.status, 303, url);
+      assert.equal(posted.headers.Location, '/', url);
+      assert.match(cookieOf(posted), /HttpOnly/, url);
+      assert.match(cookieOf(posted), /Secure/, url);
+    }
+
+    const wrong = call({
+      method: 'POST',
+      url: '/login',
+      body: 'password=nope&next=/login',
+    });
+    assert.equal(wrong.status, 303);
+    assert.equal(wrong.headers.Location, '/?error=1');
+    assert.equal(wrong.headers['Set-Cookie'], undefined);
+
+    const signedIn = call({
+      method: 'POST',
+      url: '/login',
+      body: `password=${encodeURIComponent(PASSWORD)}&next=/`,
+    });
+    const headers = { cookie: `${COOKIE_NAME}=${sessionFrom(signedIn)}` };
+    for (const url of ['/login', '/api/login']) {
+      const again = call({ url, headers });
+      assert.equal(again.status, 303, url);
+      assert.equal(again.headers.Location, '/', url);
+    }
+  });
+
   test('rewritten Vercel paths use __path and still require the cookie', () => {
     const blocked = call({ url: '/api/gate?__path=logos/spacex.png' });
     assert.equal(blocked.status, 401);
@@ -298,6 +345,16 @@ describe('deployment output', () => {
 
   test('publishes icons and robots.txt only, and the function still gates the site', () => {
     build();
+    const routes = JSON.parse(fs.readFileSync(path.join(OUT, 'config.json'), 'utf8')).routes;
+    const filesystemAt = routes.findIndex((route) => route.handle === 'filesystem');
+    assert.ok(filesystemAt > 0);
+    assert.deepEqual(
+      routes.slice(0, filesystemAt).filter((route) => route.dest),
+      [
+        { src: '^/api/login$', dest: '/api/gate?__path=api/login' },
+        { src: '^/api/logout$', dest: '/api/gate?__path=api/logout' },
+      ],
+    );
     assert.deepEqual(listFiles(STATIC), [...PUBLIC_FILES].sort());
     for (const leaked of ['index.html', 'news.html', 'images', 'logos', 'og-image.png', 'og-image.jpg']) {
       assert.equal(fs.existsSync(path.join(STATIC, leaked)), false, leaked);

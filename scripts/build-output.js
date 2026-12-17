@@ -64,6 +64,10 @@ function build() {
         },
         continue: true,
       },
+      // /api/* does not fall through after the filesystem handle when
+      // functions/api/gate.func exists, so these must be rewritten first.
+      { src: '^/api/login$', dest: '/api/gate?__path=api/login' },
+      { src: '^/api/logout$', dest: '/api/gate?__path=api/logout' },
       { handle: 'filesystem' },
       { src: '^/$', dest: '/api/gate?__path=' },
       { src: '^/(.+)$', dest: '/api/gate?__path=$1' },
